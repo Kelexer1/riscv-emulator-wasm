@@ -1,0 +1,6 @@
+[submodule "riscv-emulator"]
+	path = riscv-emulator
+	url = https://github.com/Kelexer1/riscv-emulator
+[submodule "riscv-assembler"]
+	path = riscv-assembler
+	url = https://github.com/Kelexer1/riscv-assembler

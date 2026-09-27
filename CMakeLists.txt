@@ -1,81 +1,82 @@
-cmake_minimum_required(VERSION 3.15)
+cmake_minimum_required(VERSION 3.21)
 
 if(NOT DEFINED CMAKE_C_COMPILER)
     set(CMAKE_C_COMPILER gcc)
 endif()
 
-project(RISCV-Emulator LANGUAGES C)
+project(RISCV-WASM LANGUAGES C)
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-if(NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
+set(RISCV_ASSEMBLER_DIR "${CMAKE_SOURCE_DIR}/riscv-assembler" CACHE PATH "assembler dir")
+set(RISCV_EMULATOR_DIR "${CMAKE_SOURCE_DIR}/riscv-emulator" CACHE PATH "emulator dir")
+
+if(NOT EXISTS "${RISCV_EMULATOR_DIR}/src")
+    message(FATAL_ERROR "riscv-emulator sources not found at ${RISCV_EMULATOR_DIR}")
 endif()
 
-message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
+if(NOT EXISTS "${RISCV_ASSEMBLER_DIR}/src")
+    message(FATAL_ERROR "riscv-assembler not found at ${RISCV_ASSEMBLER_DIR}")
+endif()
 
 add_compile_options(-Wall -Wextra -Werror -pedantic)
 
-if(CMAKE_BUILD_TYPE STREQUAL "Debug" OR CMAKE_BUILD_TYPE STREQUAL "Test")
-    add_compile_options(-g -O0)
-    if (NOT WIN32)
-        add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
-        add_link_options(-fsanitize=address)
-    endif()
-elseif(CMAKE_BUILD_TYPE STREQUAL "Release")
-    add_compile_options(-O2 -DNDEBUG)
-elseif(CMAKE_BUILD_TYPE STREQUAL "Profile")
-    add_compile_options(-O2 -g -fno-omit-frame-pointer)
-endif()
+if(EMSCRIPTEN)
+    set(WASM_API_SOURCE "${CMAKE_SOURCE_DIR}/wasm/wasm_api.c" CACHE FILEPATH "wasm binding dir")
+    set(WASM_OUTPUT_DIR "${CMAKE_BINARY_DIR}" CACHE PATH "output dir")
 
-file(GLOB SOURCES CONFIGURE_DEPENDS "src/*.c")
+    set(WASM_CORE_SOURCES ${SOURCES})
+    list(FILTER WASM_CORE_SOURCES EXCLUDE REGEX ".*/(main|debugger_cli)\\.c$")
 
-if(NOT CMAKE_BUILD_TYPE STREQUAL "Test")
-    add_executable(riscv-emulator
-        src/main.c
-        ${SOURCES}
+    file(GLOB WASM_ASSEMBLER_SOURCES CONFIGURE_DEPENDS "${RISCV_ASSEMBLER_DIR}/src/*.c")
+    list(FILTER WASM_ASSEMBLER_SOURCES EXCLUDE REGEX ".*/main\\.c$")
+
+    # arena.c, helper.c, riscv.c, instruction_to_binary.c, and symbol_table.c exist in BOTH
+    # repos (they predate the split) and define several of the same function names. Linking
+    # both copies unmodified fails with "multiple definition" errors, and blindly allowing
+    # duplicates is not safe here: the two copies of get_format() disagree on FENCE/FENCE_I
+    # (the assembler never needed to support those), so whichever one happened to win the link
+    # would silently mis-disassemble fence instructions. Instead, rename just the assembler's
+    # copies of the colliding symbols at compile time, so both implementations coexist and the
+    # emulator's copies -- the ones wasm_api.c's headers actually declare -- stay canonical.
+    set(WASM_ASSEMBLER_SYMBOL_RENAMES
+        arena_alloc=asmc_arena_alloc
+        arena_free=asmc_arena_free
+        arena_init=asmc_arena_init
+        print_binary=asmc_print_binary
+        strlenequal=asmc_strlenequal
+        get_format=asmc_get_format
+        mnemonic_to_str=asmc_mnemonic_to_str
+        parse_directive=asmc_parse_directive
+        parse_mnemonic=asmc_parse_mnemonic
+        parse_pseudo=asmc_parse_pseudo
+        parse_register=asmc_parse_register
+        free_symbol_table=asmc_free_symbol_table
+        resolve_symbol=asmc_resolve_symbol
+        value_to_symbol=asmc_value_to_symbol
     )
-    target_include_directories(riscv-emulator PRIVATE include)
-endif()
+    set_source_files_properties(${WASM_ASSEMBLER_SOURCES} PROPERTIES
+        COMPILE_DEFINITIONS "${WASM_ASSEMBLER_SYMBOL_RENAMES}"
+    )
 
-if(CMAKE_BUILD_TYPE STREQUAL "Test")
-    enable_testing()
+    add_executable(riscv-wasm ${WASM_CORE_SOURCES} ${WASM_ASSEMBLER_SOURCES} ${WASM_API_SOURCE})
+    target_include_directories(riscv-wasm PRIVATE "${RISCV_EMULATOR_DIR}/include" "${RISCV_ASSEMBLER_DIR}/include")
 
-    add_library(riscv_core ${SOURCES})
-    target_include_directories(riscv_core PUBLIC include)
+    set_target_properties(riscv-wasm PROPERTIES
+        OUTPUT_NAME riscv
+        RUNTIME_OUTPUT_DIRECTORY "${WASM_OUTPUT_DIR}"
+    )
 
-    macro(add_test_exe TEST_NAME)
-        add_executable(${TEST_NAME}
-            test/${TEST_NAME}.c
-            test/unity/unity.c
-        )
-        target_include_directories(${TEST_NAME} PRIVATE include test/unity)
-        target_link_libraries(${TEST_NAME} PRIVATE riscv_core)
-        add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
-    endmacro()
-
-    add_test_exe(test_arena)
-    add_test_exe(test_helper)
-    add_test_exe(test_dynamic_array)
-    add_test_exe(test_riscv)
-
-    add_test_exe(test_lexer)
-    add_test_exe(test_parser)
-    add_test_exe(test_expander)
-    add_test_exe(test_first_pass)
-    add_test_exe(test_instruction_to_binary)
-    add_test_exe(test_second_pass)
-    add_test_exe(test_api_assembler)
-
-    add_test_exe(test_memory)
-
-    add_test_exe(test_binary_to_instruction)
-    add_test_exe(test_loader)
-    add_test_exe(test_api_emulator)
-    add_test_exe(test_emulator)
-
-    add_test_exe(test_api_debugger)
-    add_test_exe(test_api_disassembler)
-    add_test_exe(test_debugger_cli)
+    target_link_options(riscv-wasm PRIVATE
+        -sMODULARIZE=1
+        -sEXPORT_ES6=1
+        -sEXPORT_NAME=createRiscv
+        -sENVIRONMENT=web,worker,node
+        -sALLOW_MEMORY_GROWTH=1
+        -sEXPORTED_FUNCTIONS=_malloc,_free
+        -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,UTF8ToString,stringToUTF8,lengthBytesUTF8
+    )
+else()
+    message(FATAL_ERROR "Emscripten not detected")
 endif()

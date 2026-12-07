@@ -5,6 +5,7 @@
 #include "api_disassembler.h"
 #include "api_emulator.h"
 #include "elf32_load.h"
+#include "elf32.h"
 #include "elf_emit.h"
 #include "loader.h"
 #include "memory.h"
@@ -15,6 +16,64 @@
 #include <string.h>
 
 #define EXPORT EMSCRIPTEN_KEEPALIVE
+
+static char wasm_input_buffer[4096];
+static size_t wasm_input_length;
+static size_t wasm_input_position;
+static char wasm_output_buffer[16384];
+static size_t wasm_output_length;
+
+EXPORT void wasm_input_reset(void) {
+  wasm_input_length = 0;
+  wasm_input_position = 0;
+}
+
+EXPORT void wasm_input_feed(const char* input) {
+  if (!input)
+    return;
+  size_t remaining = sizeof(wasm_input_buffer) - wasm_input_length;
+  size_t input_length = strlen(input);
+  if (input_length > remaining)
+    input_length = remaining;
+  memcpy(wasm_input_buffer + wasm_input_length, input, input_length);
+  wasm_input_length += input_length;
+}
+
+static int wasm_read_char(void* context) {
+  (void)context;
+  if (wasm_input_position >= wasm_input_length)
+    return EOF;
+  return (unsigned char)wasm_input_buffer[wasm_input_position++];
+}
+
+static int wasm_write_output(void* context, const char* text, size_t length) {
+  (void)context;
+  size_t remaining = sizeof(wasm_output_buffer) - wasm_output_length - 1;
+  if (length > remaining)
+    length = remaining;
+  memcpy(wasm_output_buffer + wasm_output_length, text, length);
+  wasm_output_length += length;
+  wasm_output_buffer[wasm_output_length] = '\0';
+  return 1;
+}
+
+EXPORT char* wasm_output_take(void) {
+  char* output = malloc(wasm_output_length + 1);
+  if (!output)
+    return NULL;
+  memcpy(output, wasm_output_buffer, wasm_output_length + 1);
+  wasm_output_length = 0;
+  wasm_output_buffer[0] = '\0';
+  return output;
+}
+
+static void attach_wasm_io(DebuggerState* dbg) {
+  dbg->prog->io = (ProgramIO){
+    .context = NULL,
+    .read_char = wasm_read_char,
+    .write = wasm_write_output,
+  };
+}
 
 static char* dup_n(const char* s, size_t n) {
   char* out = malloc(n + 1);
@@ -117,6 +176,7 @@ EXPORT DebuggerState* wasm_session_open(const char* src) {
   session->prog_source = ap;
   session->elf_buf = elf_buf;
   debugger_init(&session->dbg, ps, &session->image, ap->symbol_table);
+  attach_wasm_io(&session->dbg);
 
   return (DebuggerState*)session;
 }
@@ -131,10 +191,22 @@ EXPORT void wasm_session_close(DebuggerState* dbg) {
   free(session);
 }
 
-EXPORT int wasm_dbg_reset(DebuggerState* dbg) { return debugger_reset(dbg); }
+EXPORT int wasm_dbg_reset(DebuggerState* dbg) {
+  if (!debugger_reset(dbg))
+    return 0;
+  attach_wasm_io(dbg);
+  return 1;
+}
 EXPORT int wasm_dbg_is_paused(const DebuggerState* dbg) { return dbg->is_paused; }
 EXPORT ProgramState* wasm_dbg_prog(const DebuggerState* d) { return d->prog; }
 EXPORT SymbolTable* wasm_dbg_symtab(const DebuggerState* d) { return d->symbol_table; }
+EXPORT int wasm_resume(DebuggerState* d) {
+  if (!d || !d->prog)
+    return 0;
+  if (d->prog->status == CPU_HALTED)
+    d->prog->status = CPU_RUNNING;
+  return 1;
+}
 
 EXPORT int wasm_step(DebuggerState* d) { return debugger_step(d); }
 EXPORT int wasm_continue(DebuggerState* d) { return debugger_continue(d); }
@@ -176,6 +248,12 @@ EXPORT int wasm_wp_is_active(const DebuggerState* d, int i) { return d->watchpoi
 
 EXPORT uint32_t wasm_pc(const DebuggerState* d) { return d->prog->pc; }
 EXPORT uint32_t wasm_reg(const DebuggerState* d, uint32_t i) { return i < 32 ? d->prog->registers[i] : 0; }
+EXPORT int wasm_set_reg(DebuggerState* d, uint32_t i, uint32_t value) {
+  if (i == 0 || i >= 32)
+    return 0;
+  d->prog->registers[i] = value;
+  return 1;
+}
 EXPORT int wasm_cpu_status(const DebuggerState* d) { return d->prog->status; }
 EXPORT int wasm_exit_code(const DebuggerState* d) { return d->prog->exit_code; }
 EXPORT uint32_t wasm_heap_break(const DebuggerState* d) { return d->prog->heap_break; }
@@ -231,8 +309,48 @@ EXPORT int wasm_read_mem(const DebuggerState* d, uint32_t addr, uint8_t* out, ui
   return ACCESS_OK;
 }
 
+EXPORT int wasm_read_u8(const DebuggerState* d, uint32_t addr, uint8_t* out) {
+  return mem_read_u8(&d->prog->pt, addr, out);
+}
+
+EXPORT uint32_t wasm_read_u8_value(const DebuggerState* d, uint32_t addr) {
+  uint8_t value = 0;
+  return mem_read_u8(&d->prog->pt, addr, &value) == ACCESS_OK ? value : UINT32_MAX;
+}
+
 EXPORT int wasm_read_u32(const DebuggerState* d, uint32_t addr, uint32_t* out) {
   return mem_read_u32(&d->prog->pt, addr, out);
+}
+
+EXPORT uint32_t wasm_read_u32_value(const DebuggerState* d, uint32_t addr) {
+  uint32_t value = 0;
+  return mem_read_u32(&d->prog->pt, addr, &value) == ACCESS_OK ? value : UINT32_MAX;
+}
+
+EXPORT int wasm_memory_readable(const DebuggerState* d, uint32_t addr, uint32_t size) {
+  if (size == 1) {
+    uint8_t value;
+    return mem_read_u8(&d->prog->pt, addr, &value) == ACCESS_OK;
+  }
+  if (size == 4) {
+    uint32_t value;
+    return mem_read_u32(&d->prog->pt, addr, &value) == ACCESS_OK;
+  }
+  return 0;
+}
+
+EXPORT int wasm_write_u8(DebuggerState* d, uint32_t addr, uint32_t value) {
+  uint8_t byte = (uint8_t)value;
+  return mem_write_raw(&d->prog->pt, addr, &byte, sizeof byte, MEMORY_READ | MEMORY_WRITE);
+}
+
+EXPORT int wasm_write_u16(DebuggerState* d, uint32_t addr, uint32_t value) {
+  uint16_t word = (uint16_t)value;
+  return mem_write_raw(&d->prog->pt, addr, &word, sizeof word, MEMORY_READ | MEMORY_WRITE);
+}
+
+EXPORT int wasm_write_u32(DebuggerState* d, uint32_t addr, uint32_t value) {
+  return mem_write_raw(&d->prog->pt, addr, &value, sizeof value, MEMORY_READ | MEMORY_WRITE);
 }
 
 EXPORT const char* wasm_mem_result_str(int r) { return mem_access_result_to_str((MemoryAccessResult)r); }
@@ -252,7 +370,13 @@ EXPORT uint32_t wasm_rodata_size(const DebuggerState* d) {
 EXPORT uint32_t wasm_entry_offset(const DebuggerState* d) { return ((const WasmSession*)d)->prog_source->entry_offset; }
 
 EXPORT uint32_t wasm_text_base(const DebuggerState* d) {
-  return d->prog->pc - ((const WasmSession*)d)->prog_source->entry_offset;
+  const WasmSession* session = (const WasmSession*)d;
+  for (size_t i = 0; i < session->image.nsegments; i++) {
+    const Elf32LoadSegment* segment = &session->image.segments[i];
+    if (segment->flags & PF_X)
+      return segment->vaddr;
+  }
+  return 0;
 }
 
 EXPORT int wasm_addr_to_line(const DebuggerState* d, uint32_t addr, uint32_t text_base, uint32_t* out_line) {
@@ -268,6 +392,16 @@ EXPORT int wasm_line_to_addr(const DebuggerState* d, uint32_t line, uint32_t tex
   if (out_addr)
     *out_addr = text_base + off;
   return 1;
+}
+
+EXPORT uint32_t wasm_addr_for_line(const DebuggerState* d, uint32_t line, uint32_t text_base) {
+  uint32_t addr = 0;
+  return wasm_line_to_addr(d, line, text_base, &addr) ? addr : 0;
+}
+
+EXPORT uint32_t wasm_line_for_addr(const DebuggerState* d, uint32_t addr, uint32_t text_base) {
+  uint32_t line = 0;
+  return wasm_addr_to_line(d, addr, text_base, &line) ? line : 0;
 }
 
 EXPORT int wasm_bp_add_line(DebuggerState* d, uint32_t line, uint32_t text_base) {
@@ -294,6 +428,13 @@ EXPORT int wasm_sym_lookup(SymbolTable* t, const char* name, size_t len, uint32_
   if (out_value)
     *out_value = s.value;
   return 1;
+}
+
+EXPORT uint32_t wasm_symbol_value(const DebuggerState* d, const char* name, size_t len) {
+  Symbol s;
+  if (!d || !d->symbol_table || !name || !resolve_symbol(d->symbol_table, name, len, &s))
+    return UINT32_MAX;
+  return s.value;
 }
 
 EXPORT char* wasm_sym_name_for_value(SymbolTable* t, uint32_t val, int type) {
